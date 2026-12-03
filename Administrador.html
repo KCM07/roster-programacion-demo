@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recursos Hídricos · Administrador</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef4f9;color:#17324a;font:16px/1.5 'Segoe UI',sans-serif}header{background:#153b59;color:#fff;padding:18px max(24px,calc((100% - 940px)/2));white-space:nowrap}header strong{font-size:20px}main{width:min(940px,calc(100% - 32px));margin:36px auto}h1{margin:0 0 8px;font-size:clamp(28px,5vw,40px)}h2{font-size:20px;margin:0 0 12px}.card{background:#fff;border:1px solid #d3e1ed;border-radius:16px;padding:24px;margin:18px 0}p{margin:0 0 12px}.muted,small{color:#476177}button,input,select,textarea{font:inherit}button,input,select,textarea{padding:8px 12px;border:1px solid #b8ccda;border-radius:8px}button{background:#0067a5;color:white;cursor:pointer;font-weight:600}button:disabled{opacity:.56;cursor:default}button.secondary{background:#fff;color:#005789}label{display:block;font-weight:600}input,select,textarea{color:inherit;background:#fff}textarea{width:100%}.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}table{width:100%;border-collapse:collapse;margin:16px 0}th,td{text-align:left;padding:8px;border-bottom:1px solid #dbe6ee}th{background:#f2f7fb}.scroll{overflow-x:auto}.badge{display:inline-block;background:#e5f3fa;color:#164867;border-radius:999px;padding:3px 10px;font-size:14px}.notice{padding:12px;border-radius:8px;background:#e5f3fa;margin-top:16px;white-space:pre-line}.notice:empty{display:none}details{margin-top:14px}summary{cursor:pointer;font-weight:600}li{margin:6px 0}fieldset{border:0;padding:0;margin:0}fieldset:disabled{opacity:.76}
+</style>
+</head>
+<body>
+<header><strong>Anddes</strong> &nbsp; · &nbsp; Recursos Hídricos</header>
+<main id="app"></main>
+<script>
+'use strict';
+const admin = true;
+const person = 'Colaborador de prueba';
+const marks = { OF:'Oficina', C:'Campo', V:'Vacaciones', D:'Descanso', DPA:'Paternidad', DMA:'Maternidad', DM:'Descanso médico' };
+const storageKey = 'anddes-entregas-piloto-v1-' + (admin ? 'admin' : 'persona');
+const app = document.getElementById('app');
+const state = JSON.parse(localStorage.getItem(storageKey) || '{}');
+const canLink = typeof globalThis.showDirectoryPicker === 'function';
+const folderMode = {mode:admin?'read':'readwrite'};
+let folder;
+const escape = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+const day = 86400000;
+const iso = value => new Date(value).toISOString().slice(0,10);
+const dateValue = date => Date.parse(date + 'T00:00:00Z');
+const today = new Date();
+const localDate = new Date(today.getTime() - today.getTimezoneOffset()*60000);
+let week = iso(Date.UTC(localDate.getUTCFullYear(), localDate.getUTCMonth(), localDate.getUTCDate()) - ((localDate.getUTCDay()+6)%7)*day);
+const dateList = monday => Array.from({length:7}, (_,i) => iso(dateValue(monday) + day*i));
+const dateLabel = date => new Intl.DateTimeFormat('es-PE',{weekday:'short',day:'numeric',month:'short',year:'numeric',timeZone:'UTC'}).format(new Date(dateValue(date)));
+const notify = message => { document.getElementById('status').textContent = message; };
+const persist = () => localStorage.setItem(storageKey, JSON.stringify(state));
+const has = (object,key) => Object.prototype.hasOwnProperty.call(object,key);
+
+function validDelivery(item) {
+  if (!item || item.version!==1 || item.person!==person || typeof item.id!=='string' || !/^[a-f0-9]{32}$/.test(item.id) ||
+      !['envio','correccion'].includes(item.kind) || typeof item.week!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(item.week) ||
+      !Number.isFinite(dateValue(item.week)) || iso(dateValue(item.week))!==item.week || new Date(dateValue(item.week)).getUTCDay()!==1 ||
+      !Array.isArray(item.days) || item.days.length!==7 || !item.days.every(mark=>typeof mark==='string' && has(marks,mark))) return false;
+  return item.kind==='envio' || (typeof item.original==='string' && /^[a-f0-9]{32}$/.test(item.original) &&
+    typeof item.reason==='string' && item.reason.trim().length>0 && item.reason.length<=500);
+}
+
+function merge(database,item) {
+  if (!validDelivery(item)) throw new Error('Formato de entrega inválido');
+  if (has(database.received,item.id)) return 'Duplicada';
+  const current = database.weeks[item.week];
+  if (item.kind==='envio') {
+    if (current) throw new Error('Ya existe un envío para esa semana');
+    database.weeks[item.week]=item;
+  } else {
+    if (!current || current.id!==item.original) throw new Error('Importa primero el envío vigente de esta corrección');
+    if (item.days.every((mark,index)=>mark===current.days[index])) throw new Error('La corrección no contiene cambios');
+    database.pending[item.id]=item;
+  }
+  database.received[item.id]=true;
+  return item.kind==='envio'?'Importada':'Pendiente de aprobación';
+}
+
+function decide(database,id,approve) {
+  const draft=database.pending[id];
+  if (!draft) throw new Error('La solicitud ya fue revisada');
+  if (approve && database.weeks[draft.week]?.id!==draft.original) throw new Error('El envío vigente cambió. La solicitud debe rechazarse y rehacerse');
+  if (approve) database.weeks[draft.week]=draft;
+  delete database.pending[id];
+}
+
+async function folderPreference(save) {
+  const db=await new Promise((resolve,reject)=>{
+    const request=indexedDB.open('anddes-piloto-carpetas',1);
+    request.onupgradeneeded=()=>request.result.createObjectStore('carpetas');
+    request.onsuccess=()=>resolve(request.result);
+    request.onerror=()=>reject(request.error);
+  });
+  try{
+    return await new Promise((resolve,reject)=>{
+      const transaction=db.transaction('carpetas',save?'readwrite':'readonly');
+      const store=transaction.objectStore('carpetas');
+      const request=save?store.put(folder,storageKey):store.get(storageKey);
+      transaction.oncomplete=()=>resolve(request.result);
+      transaction.onabort=()=>reject(transaction.error);
+    });
+  }finally{db.close();}
+}
+
+function folderStatus() {
+  document.getElementById('folder-status').textContent=folder?'Carpeta seleccionada: '+folder.name:'Carpeta sin vincular';
+  if(admin)document.getElementById('read-folder').disabled=!folder;
+}
+
+function folderButtons() {
+  return canLink?'<div class="row"><button id="pick-folder" type="button" class="secondary">Vincular carpeta de OneDrive</button>'+
+    (admin?'<button id="read-folder" type="button">Leer carpeta de entregas</button>':'')+
+    '<small id="folder-status"></small></div>':'<p class="muted">Este navegador no permite vincular carpetas. Usa la importación o descarga manual.</p>';
+}
+
+function bindFolder() {
+  if(!canLink)return;
+  folderStatus();
+  document.getElementById('pick-folder').onclick=async()=>{
+    try{
+      folder=await globalThis.showDirectoryPicker({id:'anddes-roster-entregas',...folderMode});
+      folderStatus();
+      await folderPreference(true).catch(()=>notify('Carpeta vinculada en esta sesión. El navegador no pudo recordarla para la próxima vez.'));
+    }catch(error){if(error.name!=='AbortError')notify('No se pudo vincular. Selecciona Entregas de prueba desde el Explorador.');}
+  };
+}
+
+async function permittedFolder() {
+  if(await folder.queryPermission(folderMode)==='granted'||await folder.requestPermission(folderMode)==='granted')return folder;
+  throw new Error('No se concedió acceso a la carpeta. Vuelve a vincularla o autoriza el acceso.');
+}
+
+const filename = item => 'Roster-Piloto-'+item.week+'-'+item.kind+'-'+item.id+'.json';
+const encode = item => JSON.stringify(item,null,2);
+
+async function writeDelivery(item) {
+  const directory=await permittedFolder();
+  const entry=await directory.getFileHandle(filename(item),{create:true});
+  const writer=await entry.createWritable();
+  try{await writer.write(encode(item));await writer.close();}
+  catch(error){await writer.abort().catch(()=>{});throw error;}
+}
+
+function download(item) {
+  const url=URL.createObjectURL(new Blob([encode(item)],{type:'application/json'}));
+  const link=document.createElement('a');
+  link.href=url;
+  link.download=filename(item);
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+  notify('Archivo generado. Si quedó en Descargas, súbelo a Entregas de prueba en OneDrive.');
+}
+
+function renderCollaborator(editing=false) {
+  state.submissions ??= {};
+  const sent=state.submissions[week];
+  app.innerHTML='<h1>Entrega semanal</h1><p class="muted">Prueba de OneDrive · '+person+'</p><section class="card">'+
+    folderButtons()+
+    '<div class="row"><button id="prev" class="secondary">Semana anterior</button><button id="next" class="secondary">Semana siguiente</button></div>'+
+    '<p class="notice"><strong>'+dateLabel(week)+' al '+dateLabel(dateList(week)[6])+'</strong></p>'+
+    '<form id="delivery"><fieldset '+(sent&&!editing?'disabled':'')+'><table><thead><tr><th>Día</th><th>Programación</th></tr></thead><tbody>'+
+    dateList(week).map((date,i)=>'<tr><td><label for="day'+i+'">'+dateLabel(date)+'</label></td><td><select required id="day'+i+'" name="day'+i+'"><option value="">Seleccionar</option>'+Object.entries(marks).map(([code,label])=>'<option value="'+code+'" '+(sent?.days[i]===code?'selected':'')+'>'+label+'</option>').join('')+'</select></td></tr>').join('')+
+    '</tbody></table>'+(editing?'<label for="reason">Motivo de la corrección</label><textarea id="reason" rows="2" maxlength="500" required></textarea>':'')+
+    (!(sent&&!editing)?'<button id="send" type="submit">'+(editing?'Enviar solicitud de corrección':'Guardar y enviar')+'</button>':'')+'</fieldset></form>'+
+    (sent&&!editing?'<div class="row"><span class="badge">Envío inicial guardado</span><button id="again" class="secondary">Volver a descargar</button><button id="edit" class="secondary">Solicitar corrección</button></div>':'')+
+    '<p id="status" class="notice" role="status"></p></section>';
+  bindFolder();
+  for(const [id,offset] of [['prev',-7],['next',7]]) document.getElementById(id).onclick=()=>{week=iso(dateValue(week)+offset*day);renderCollaborator();};
+  if(sent&&!editing){document.getElementById('again').onclick=()=>download(sent);document.getElementById('edit').onclick=()=>renderCollaborator(true);}
+  document.getElementById('delivery').onsubmit=async event=>{
+    event.preventDefault();
+    const draft={version:1,id:Array.from(crypto.getRandomValues(new Uint8Array(16)), byte=>byte.toString(16).padStart(2,'0')).join(''),person,week,kind:editing?'correccion':'envio',days:dateList(week).map((_,i)=>document.getElementById('day'+i).value)};
+    if(editing){draft.original=sent.id;draft.reason=document.getElementById('reason').value.trim();}
+    if(!validDelivery(draft)){notify('Completa todos los días y, si corresponde, el motivo de la corrección.');return;}
+    if(editing&&draft.days.every((mark,i)=>mark===sent.days[i])){notify('Cambia al menos un día antes de solicitar la corrección.');return;}
+    if(folder){
+      const button=document.getElementById('send');
+      if(button.disabled)return;
+      button.disabled=true;
+      notify('Guardando en la carpeta seleccionada…');
+      try{await writeDelivery(draft);}
+      catch(error){button.disabled=false;notify('No se pudo guardar en OneDrive. '+error.message);return;}
+    }
+    if(!editing){state.submissions[draft.week]=draft;persist();}
+    renderCollaborator();
+    if(folder)notify('Guardado en '+folder.name+'. OneDrive sincronizará la entrega cuando esté conectado.');
+    else download(draft);
+  };
+}
+
+function scheduleTable(item,previous) {
+  return '<div class="scroll"><table><thead><tr><th>Día</th>'+(previous?'<th>Vigente</th><th>Propuesta</th>':'<th>Programación</th>')+'</tr></thead><tbody>'+dateList(item.week).map((date,i)=>'<tr><td>'+dateLabel(date)+'</td>'+(previous?'<td>'+marks[previous.days[i]]+'</td>':'')+'<td>'+marks[item.days[i]]+'</td></tr>').join('')+'</tbody></table></div>';
+}
+
+function renderAdmin(message='') {
+  state.weeks ??= {}; state.pending ??= {}; state.received ??= {};
+  const official=Object.values(state.weeks).sort((a,b)=>b.week.localeCompare(a.week));
+  app.innerHTML='<h1>Recepción de entregas</h1><p class="muted">Prueba de OneDrive · Administrador</p><section class="card">'+
+    '<h2>Importar archivos</h2>'+folderButtons()+'<label for="files">Seleccionar archivos manualmente</label><input type="file" id="files" accept=".json" multiple><p id="status" class="notice" role="status"></p></section>'+
+    '<section class="card"><h2>Programación recibida</h2><p>'+official.length+' semana(s) · '+official.reduce((sum,item)=>sum+item.days.length,0)+' días</p>'+
+    official.map(item=>'<details open><summary>'+person+' · Semana del '+dateLabel(item.week)+'</summary>'+scheduleTable(item)+'</details>').join('')+'</section>'+
+    '<section class="card"><h2>Correcciones pendientes</h2>'+ (Object.values(state.pending).map(item=>'<div><p><strong>Semana del '+dateLabel(item.week)+'</strong></p><p>'+escape(item.reason)+'</p>'+scheduleTable(item,state.weeks[item.week])+'<div class="row"><button data-action="approve" data-id="'+item.id+'">Aprobar</button><button class="secondary" data-action="reject" data-id="'+item.id+'">Rechazar</button></div></div>').join('') || '<p class="muted">Sin correcciones pendientes.</p>')+'</section>';
+  notify(message);
+  bindFolder();
+  const input=document.getElementById('files');
+  input.onchange=async()=>{input.disabled=true;await importFiles([...input.files]);};
+  if(canLink)document.getElementById('read-folder').onclick=async event=>{
+    event.currentTarget.disabled=true;
+    input.disabled=true;
+    try{
+      const directory=await permittedFolder();
+      const files=[];
+      for await(const entry of directory.values()){
+        if(entry.kind==='file'&&/^Roster-Piloto-.+\.json$/i.test(entry.name))files.push(await entry.getFile());
+      }
+      await importFiles(files,true);
+    }catch(error){renderAdmin('No se pudo leer la carpeta. '+error.message);}
+  };
+  for(const button of app.querySelectorAll('button[data-action]')) button.onclick=()=>{
+    const approve=button.dataset.action==='approve';
+    try{decide(state,button.dataset.id,approve);persist();renderAdmin(approve?'Corrección aprobada. Programación actualizada.':'Corrección rechazada.');}
+    catch(error){notify(error.message);}
+  };
+}
+
+async function importFiles(files,skipDuplicates=false) {
+    const results=[];
+    const deliveries=[];
+    for(const file of files){
+      try{
+        if(file.size>32768)throw new Error('Archivo demasiado grande');
+        const item=JSON.parse(await file.text());
+        if(!validDelivery(item))throw new Error('Formato de entrega inválido');
+        deliveries.push({name:file.name,item});
+      }catch(error){results.push(file.name+': '+error.message);}
+    }
+    deliveries.sort((a,b)=>Number(a.item.kind==='correccion')-Number(b.item.kind==='correccion'));
+    for(const {name,item} of deliveries){
+      try{
+        const status=merge(state,item);
+        if(!skipDuplicates||status!=='Duplicada')results.push(name+': '+status);
+      }
+      catch(error){results.push(name+': '+error.message);}
+    }
+    persist();
+    renderAdmin(results.join('\n')||'No hay entregas nuevas en la carpeta.');
+}
+
+if (admin) renderAdmin(); else renderCollaborator();
+if(canLink)folderPreference(false).then(saved=>{if(saved&&!folder){folder=saved;folderStatus();}}).catch(()=>{});
+</script>
+</body>
+</html>
